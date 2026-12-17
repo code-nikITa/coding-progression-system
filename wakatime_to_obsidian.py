@@ -9,13 +9,23 @@ WakaTime -> Obsidian Daily Note Generator
 Или автоматически через cron каждый вечер:
   0 23 * * * /usr/bin/python3 /path/to/wakatime_to_obsidian.py
 
-Зависимости: pip install requests
+Требуется Python 3.9+.
 """
 
+import argparse
+import base64
+import json
+import math
+import re
 import sys
-import requests
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
+from http.client import HTTPException
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+from typing import Optional
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
 
 # ─── НАСТРОЙКИ ───────────────────────────────────────────────────────────────
 # Заполните эти два поля перед запуском:
@@ -69,37 +79,53 @@ WEEKLY_GOALS = {
 
 def get_wakatime_summary(target_date: date) -> dict:
     """Получает данные за конкретный день из WakaTime API."""
-    date_str = target_date.strftime(DATE_FORMAT)
-    url = "https://api.wakatime.com/api/v1/users/current/summaries"
-    params = {"start": date_str, "end": date_str}
-    headers = {"Authorization": f"Basic {_encode_key(WAKATIME_API_KEY)}"}
+    date_str = target_date.isoformat()
+    query = urlencode({"start": date_str, "end": date_str})
+    request = Request(f"https://api.wakatime.com/api/v1/users/current/summaries?{query}")
+    request.add_unredirected_header("Authorization", f"Basic {_encode_key(WAKATIME_API_KEY.strip())}")
 
     try:
-        resp = requests.get(url, params=params, headers=headers, timeout=10)
-        resp.raise_for_status()
-        data = resp.json()
-        return data.get("data", [{}])[0] if data.get("data") else {}
-    except requests.RequestException as e:
-        print(f"⚠️  WakaTime API ошибка: {e}")
-        return {}
+        with urlopen(request, timeout=10) as response:
+            data = json.load(response)["data"]
+    except HTTPError as error:
+        hint = {
+            401: " Проверьте WAKATIME_API_KEY.",
+            403: " Проверьте ключ и доступ к статистике аккаунта.",
+            429: " Повторите запуск позже.",
+        }.get(error.code, "")
+        raise RuntimeError(f"WakaTime API вернул HTTP {error.code}.{hint}") from error
+    except (OSError, HTTPException) as error:
+        raise RuntimeError(f"Не удалось получить данные WakaTime: {error}") from error
+    except (ValueError, KeyError, TypeError) as error:
+        raise RuntimeError("WakaTime вернул некорректный ответ.") from error
+
+    if not isinstance(data, list) or (data and not isinstance(data[0], dict)):
+        raise RuntimeError("WakaTime вернул некорректный ответ.")
+    if data and not isinstance(data[0].get("grand_total"), dict):
+        raise RuntimeError("В ответе WakaTime нет данных grand_total.")
+    return data[0] if data else {}
 
 
 def _encode_key(api_key: str) -> str:
-    import base64
     return base64.b64encode(api_key.encode()).decode()
 
 
 def parse_summary(summary: dict) -> dict:
     """Извлекает нужные поля из ответа WakaTime."""
     grand_total = summary.get("grand_total", {})
-    total_seconds = grand_total.get("total_seconds", 0)
+    total_seconds = grand_total["total_seconds"] if summary else 0
+    if not math.isfinite(total_seconds) or total_seconds < 0:
+        raise ValueError("Некорректное время кодинга.")
     total_hours = round(total_seconds / 3600, 2)
 
     languages_raw = {}
     for lang in summary.get("languages", []):
-        name = lang.get("name", "Other")
+        name = " ".join(lang.get("name", "Other").splitlines()) or "Other"
         key = name.lower().replace(" ", "_").replace("+", "plus").replace("#", "sharp")
-        hours = round(lang.get("total_seconds", 0) / 3600, 2)
+        seconds = lang.get("total_seconds", 0)
+        if not math.isfinite(seconds) or seconds < 0:
+            raise ValueError("Некорректное время кодинга по языку.")
+        hours = round(seconds / 3600, 2)
         if hours > 0:
             languages_raw[key] = {"hours": hours, "display": name}
 
@@ -125,6 +151,9 @@ def parse_summary(summary: dict) -> dict:
 
 # ИСТОРИЯ ДЛЯ СТРИКА И XP
 
+DAILY_NOTES_HEADING = "\n## Daily Notes\n"
+
+
 def load_all_daily_notes(vault: Path, folder: str) -> list[dict]:
     daily_path = vault / folder
     notes = []
@@ -134,10 +163,15 @@ def load_all_daily_notes(vault: Path, folder: str) -> list[dict]:
         try:
             d = date.fromisoformat(stem)
         except ValueError:
-            continue
+            try:
+                d = datetime.strptime(stem, DATE_FORMAT).date()
+            except ValueError:
+                continue
 
-        file_content = md_file.read_text(encoding="utf-8")
-        hours = _extract_field(file_content, "coding_time", float, 0.0)
+        file_content = md_file.read_text(encoding="utf-8").partition(DAILY_NOTES_HEADING)[0]
+        hours = _extract_field(file_content, "coding_time", float, None)
+        if hours is None or not math.isfinite(hours) or hours < 0:
+            continue
         xp = _extract_field(file_content, "xp", int, 0)
         streak = _extract_field(file_content, "streak", int, 0)
         top_lang = _extract_field(file_content, "top_lang", str, "Other")
@@ -155,8 +189,7 @@ def load_all_daily_notes(vault: Path, folder: str) -> list[dict]:
 
 
 def _extract_field(content: str, field: str, cast, default):
-    import re
-    match = re.search(rf"^{field}::\s*(.+)$", content, re.MULTILINE)
+    match = re.search(rf"^{field}::[ \t]*(.+)$", content, re.MULTILINE)
     if match:
         try:
             return cast(match.group(1).strip())
@@ -172,13 +205,9 @@ def calculate_streak(history: list[dict], today: date, today_hours: float) -> in
 
     streak = 0
     check_date = today
-    while True:
-        hours = all_days.get(check_date, 0)
-        if hours >= MIN_HOURS_FOR_STREAK:
-            streak += 1
-            check_date -= timedelta(days=1)
-        else:
-            break
+    while check_date in all_days and all_days[check_date] >= MIN_HOURS_FOR_STREAK:
+        streak += 1
+        check_date -= timedelta(days=1)
     return streak
 
 
@@ -326,20 +355,50 @@ def weekly_goal_bar(current: float, goal: float, label: str) -> str:
 
 # ГЕНЕРАЦИЯ MARKDOWN
 
-def render_note(
-    today: date,
-    parsed: dict,
-    streak: int,
-    best_streak: int,
-    xp_today: int,
-    total_xp: int,
-    history: list[dict],
-    weekly: dict,
-    history_top_lang: str = "Other",
-) -> str:
+def render_note(today: date, parsed: dict, streak: int, xp_today: int) -> str:
+    # Dataview может выполнить блок до индексации только что созданного файла.
+    # Данные из этого же запуска доступны сразу, а история приходит из индекса.
+    snapshot = {
+        "date": today.isoformat(),
+        "coding_time": parsed["total_hours"],
+        "top_lang": parsed["top_lang"],
+        "top_lang_hours": parsed["top_lang_hours"],
+        "other_hours": parsed["other_hours"],
+        "xp": xp_today,
+        "streak": streak,
+    }
+    folder = Path(DAILY_FOLDER).as_posix()
+    folder_js = json.dumps("" if folder == "." else folder)
+    day_js = f"""const indexedPage = dv.current();
+const generatedDay = {json.dumps(snapshot, allow_nan=False)};
+const day = {{ ...generatedDay, ...indexedPage, date: generatedDay.date }};
+"""
+    pages_js = day_js + rf"""const origin = dv.currentFilePath;
+const folder = indexedPage?.file?.folder ??
+  (origin ? origin.split("/").slice(0, -1).join("/") : {folder_js});
+const codingPages = dv.pages(folder ? JSON.stringify(folder) : undefined)
+  .where(p => p.file.folder === folder && p.coding_time != null)
+  .array()
+  .map(p => ({{ ...p, date: String(p.date ?? p.file.day ?? p.file.name).slice(0, 10) }}))
+  .filter(p => /^\d{{4}}-\d{{2}}-\d{{2}}$/.test(p.date) &&
+    p.date !== day.date && Number.isFinite(Number(p.coding_time)) && Number(p.coding_time) >= 0);
+codingPages.push(day);
+"""
+    local_date_js = """function localDateStr(d) {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+"""
+    hours_js = """const hoursText = h => h.toFixed(h > 0 && h < 0.1 ? 2 : 1);
+"""
+    escape_js = """const escapeText = text => String(text).replace(/[&<>]/g, c =>
+  ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]);
+"""
 
     note = f"""---
-date: {today.strftime(DATE_FORMAT)}
+date: {today.isoformat()}
 tags: [daily, coding]
 ---
 
@@ -349,7 +408,6 @@ tags: [daily, coding]
 
 ## WakaTime Data
 
-date:: {today.strftime(DATE_FORMAT)}
 coding_time:: {parsed['total_hours']}
 top_lang:: {parsed['top_lang']}
 top_lang_hours:: {parsed['top_lang_hours']}
@@ -362,12 +420,12 @@ streak:: {streak}
 ## Today's Session
 
 ```dataviewjs
-const h      = Number(dv.current().coding_time)    || 0;
-const topH   = Number(dv.current().top_lang_hours) || 0;
-const otherH = Number(dv.current().other_hours)    || 0;
-const topLang = String(dv.current().top_lang || "Other");
+{day_js}{hours_js}{escape_js}const h      = Number(day.coding_time)    || 0;
+const topH   = Number(day.top_lang_hours) || 0;
+const otherH = Number(day.other_hours)    || 0;
+const topLang = escapeText(day.top_lang || "Other");
 
-const fmt = v => v > 0 ? v.toFixed(1) + "h" : "0h";
+const fmt = v => v > 0 ? hoursText(v) + "h" : "0h";
 
 let status = "", pill = "";
 if      (h >= 6) {{ status = "Legendary Day";     pill = "Legendary Session"; }}
@@ -480,7 +538,7 @@ const html = `
   <div style="text-align:center;position:relative;margin-bottom:16px">
     <div style="font-size:11px;color:rgba(148,163,184,0.55);letter-spacing:0.08em;text-transform:uppercase;margin-bottom:6px">Coding Time</div>
     <div style="font-size:52px;font-weight:800;line-height:1;color:#fff;letter-spacing:-2px">
-      ${{h > 0 ? h.toFixed(1) : "0"}}<span style="font-size:32px;font-weight:700;color:rgba(255,255,255,0.7)">h</span>
+      ${{h > 0 ? hoursText(h) : "0"}}<span style="font-size:32px;font-weight:700;color:rgba(255,255,255,0.7)">h</span>
     </div>
     <div style="font-size:13px;color:rgba(148,163,184,0.6);margin-top:6px">${{status}}</div>
   </div>
@@ -521,9 +579,8 @@ container.innerHTML = html;
 ## XP & Level
 
 ```dataviewjs
-const pages = dv.pages('"daily"').where(p => p.xp != null).array();
-const totalXP = pages.reduce((s, p) => s + (Number(p.xp) || 0), 0);
-const todayXP = Number(dv.current().xp) || 0;
+{pages_js}const totalXP = codingPages.reduce((s, p) => s + (Number(p.xp) || 0), 0);
+const todayXP = Number(day.xp) || 0;
 const level = Math.floor(totalXP / 100);
 const xpInLevel = totalXP % 100;
 const nextLevel = level + 1;
@@ -603,37 +660,15 @@ container.innerHTML = html;
 ## Streak
 
 ```dataviewjs
-const MIN_HOURS = {MIN_HOURS_FOR_STREAK};
-const pages = dv.pages('"daily"').array();
-
-function toDateStr(val) {{
-  if (!val) return null;
-  if (typeof val === "string") return val.slice(0, 10);
-  if (val.toFormat) return val.toFormat("yyyy-MM-dd");
-  if (val instanceof Date) return localDateStr(val);
-  return String(val).slice(0, 10);
-}}
-
-function localDateStr(d) {{
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${{y}}-${{m}}-${{day}}`;
-}}
-
-pages.sort((a, b) => {{
-  const da = toDateStr(a.date) || a.file.name;
-  const db = toDateStr(b.date) || b.file.name;
-  return da.localeCompare(db);
-}});
+{pages_js}{local_date_js}{hours_js}const MIN_HOURS = {MIN_HOURS_FOR_STREAK};
+const pages = codingPages.sort((a, b) => a.date.localeCompare(b.date));
 
 const byDate = {{}};
 for (const p of pages) {{
-  const dateStr = toDateStr(p.date) || p.file.name;
-  if (dateStr) byDate[dateStr] = Number(p.coding_time) || 0;
+  byDate[p.date] = Number(p.coding_time) || 0;
 }}
 
-const todayStr = toDateStr(dv.current().date) || (dv.current().file && dv.current().file.name);
+const todayStr = day.date;
 const [ty, tm, td] = todayStr.split("-").map(Number);
 const todayDate = new Date(ty, tm - 1, td);
 
@@ -642,8 +677,7 @@ function calcCurrentStreak() {{
   let d = new Date(todayDate);
   while (true) {{
     const key = localDateStr(d);
-    const h = byDate[key] || 0;
-    if (h >= MIN_HOURS) {{
+    if (byDate[key] >= MIN_HOURS) {{
       streak++;
       d.setDate(d.getDate() - 1);
     }} else {{
@@ -656,10 +690,8 @@ function calcCurrentStreak() {{
 function calcBestStreak() {{
   let best = 0, cur = 0, prevMs = null;
   for (const p of pages) {{
-    const dateStr = toDateStr(p.date) || p.file.name;
-    if (!dateStr) continue;
     const h = Number(p.coding_time) || 0;
-    const ms = new Date(dateStr + "T00:00:00").getTime();
+    const ms = new Date(p.date + "T00:00:00").getTime();
     if (prevMs !== null) {{
       const diff = Math.round((ms - prevMs) / 86400000);
       if (diff === 1 && h >= MIN_HOURS) cur++;
@@ -748,11 +780,11 @@ let html = `
 
 <div style="height:1px;background:rgba(255,255,255,0.08);margin-bottom:18px"></div>
 
-<div style="display:grid;grid-template-columns:repeat(7,1fr);gap:8px;margin-bottom:20px">
+<div style="display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:4px;margin-bottom:20px">
   ${{weekCells.map(c => `
     <div style="display:flex;flex-direction:column;align-items:center;gap:8px">
       <div style="
-        width:36px;height:36px;border-radius:50%;
+        width:min(100%,36px);aspect-ratio:1;box-sizing:border-box;border-radius:50%;
         display:flex;align-items:center;justify-content:center;
         background:${{c.met ? tierColor : "#1c1c1f"}};
         border:${{c.isToday ? `1.5px solid ${{tierColor}}` : "1.5px solid transparent"}};
@@ -771,7 +803,7 @@ let html = `
 <div>
   <div style="font-size:10px;color:#8b8b93;letter-spacing:1.5px;margin-bottom:8px">WEEKLY HOURS</div>
   <div style="display:flex;align-items:baseline;gap:6px;margin-bottom:8px">
-    <span style="font-size:22px;font-weight:800;color:#e5e5e5">${{weekTotal.toFixed(1)}}</span>
+    <span style="font-size:22px;font-weight:800;color:#e5e5e5">${{hoursText(weekTotal)}}</span>
     <span style="font-size:13px;color:#6b6b73">/ ${{weeklyGoal}}h</span>
     <span style="margin-left:auto;font-size:13px;color:${{tierColor}};font-weight:700">${{weekPct}}%</span>
   </div>
@@ -796,21 +828,18 @@ container.innerHTML = html;
 ## Weekly Goals
 
 ```dataviewjs
-const GOALS = {{ top_lang_hours: {WEEKLY_GOALS['top_lang_hours']}, total_hours: {WEEKLY_GOALS['total_hours']}, active_days: {WEEKLY_GOALS['streak_days']} }};
+{pages_js}{hours_js}{escape_js}const GOALS = {{ top_lang_hours: {WEEKLY_GOALS['top_lang_hours']}, total_hours: {WEEKLY_GOALS['total_hours']}, active_days: {WEEKLY_GOALS['streak_days']} }};
 const MIN_H = {MIN_HOURS_FOR_STREAK};
 
-function toDateStr(v) {{ return String(v).slice(0, 10); }}
-function toD(v) {{ return new Date(toDateStr(v) + "T00:00:00"); }}
+function toD(v) {{ return new Date(v + "T00:00:00"); }}
 
-const todayStr = toDateStr(dv.current().date) || (dv.current().file && dv.current().file.name);
-const todayDate = toD(todayStr);
+const todayDate = toD(day.date);
 const dow = (todayDate.getDay() + 6) % 7; // 0 = Monday
 const monday = new Date(todayDate); monday.setDate(todayDate.getDate() - dow);
 const prevMonday = new Date(monday); prevMonday.setDate(monday.getDate() - 7);
 
-const allPages = dv.pages('"daily"').where(p => p.date != null).array();
-const pages     = allPages.filter(p => {{ const d = toD(p.date); return d >= monday && d <= todayDate; }});
-const prevPages = allPages.filter(p => {{ const d = toD(p.date); return d >= prevMonday && d < monday; }});
+const pages     = codingPages.filter(p => {{ const d = toD(p.date); return d >= monday && d <= todayDate; }});
+const prevPages = codingPages.filter(p => {{ const d = toD(p.date); return d >= prevMonday && d < monday; }});
 
 const totalH     = pages.reduce((s,p) => s + (Number(p.coding_time)||0), 0);
 const totalHPrev = prevPages.reduce((s,p) => s + (Number(p.coding_time)||0), 0);
@@ -823,7 +852,7 @@ const deltaPct = totalHPrev > 0
 const deltaUp = deltaPct >= 0;
 
 // Топ-язык недели по суммарным часам top_lang_hours
-const langWeekTotals = {{}};
+const langWeekTotals = Object.create(null);
 for (const p of pages) {{
   const lang = String(p.top_lang || "Other");
   langWeekTotals[lang] = (langWeekTotals[lang] || 0) + (Number(p.top_lang_hours) || 0);
@@ -858,7 +887,7 @@ function statusFor(pct) {{
   return                 {{ text:"JUST STARTED",  bg:"#57534e", fg:"#e7e5e4", glow:"rgba(87,83,78,0.25)" }};
 }}
 
-function fmtNum(v) {{ return Number.isInteger(v) ? String(v) : v.toFixed(1); }}
+function fmtNum(v) {{ return Number.isInteger(v) ? String(v) : hoursText(v); }}
 
 let html = `
 <div style="
@@ -913,7 +942,7 @@ html += `
     box-shadow:0 8px 20px rgba(0,0,0,0.3), inset 0 1px 0 rgba(255,255,255,0.07);
   ">
     <div style="display:flex;align-items:center;gap:6px;font-size:11px;color:#b09d9d;letter-spacing:.6px;font-weight:600;font-family:'SF Mono','Consolas',monospace">${{emoji("26a1",13)}} HOURS CODED</div>
-    <div style="font-size:28px;font-weight:800;color:#f9f1f1;margin-top:6px">${{totalH.toFixed(1)}}<span style="font-size:15px;color:#b09d9d;font-weight:600">h</span></div>
+    <div style="font-size:28px;font-weight:800;color:#f9f1f1;margin-top:6px">${{hoursText(totalH)}}<span style="font-size:15px;color:#b09d9d;font-weight:600">h</span></div>
     <div style="font-size:12px;color:${{deltaClr}};margin-top:5px;font-weight:700">${{deltaSign}} ${{Math.abs(deltaPct)}}% vs last week</div>
   </div>
   <div style="
@@ -951,7 +980,7 @@ goals.forEach((g, i) => {{
           display:flex;align-items:center;justify-content:center;
           box-shadow:0 0 16px ${{col.c}}33;
         ">${{emoji(g.code, 24)}}</div>
-        <span style="font-size:16px;font-weight:600;color:#f5eaea">${{g.label}}</span>
+        <span style="font-size:16px;font-weight:600;color:#f5eaea">${{escapeText(g.label)}}</span>
       </div>
       <span style="
         font-size:11px;font-weight:700;letter-spacing:.5px;
@@ -1013,17 +1042,13 @@ container.innerHTML = html;
 ## Today's Achievements
 
 ```dataviewjs
-const h        = Number(dv.current().coding_time) || 0;
-const streak   = Number(dv.current().streak)      || 0;
-const todayXP  = Number(dv.current().xp)           || 0;
+{pages_js}const h        = Number(day.coding_time) || 0;
+const streak   = Number(day.streak)      || 0;
+const todayXP  = Number(day.xp)          || 0;
+const todayStr = day.date;
 
-function dstr(v) {{ return String(v).slice(0,10); }}
-const todayStr = dstr(dv.current().date);
-
-const allPages  = dv.pages('"daily"').where(p => p.xp != null && p.date != null).array();
-
-const totalXPBefore = allPages
-  .filter(p => dstr(p.date) < todayStr)
+const totalXPBefore = codingPages
+  .filter(p => p.date < todayStr)
   .reduce((s,p) => s + (Number(p.xp)||0), 0);
 const totalXP = totalXPBefore + todayXP;
 
@@ -1068,8 +1093,8 @@ const itemsBonusTotal = items.reduce((s,it) => s + it.bonus, 0);
 const todayDateObj = new Date(todayStr + "T00:00:00");
 const weekAgoObj    = new Date(todayDateObj); weekAgoObj.setDate(weekAgoObj.getDate() - 6);
 let weekBonusXP = 0;
-for (const p of allPages) {{
-  const pd = new Date(dstr(p.date) + "T00:00:00");
+for (const p of codingPages) {{
+  const pd = new Date(p.date + "T00:00:00");
   if (pd < weekAgoObj || pd > todayDateObj) continue;
   const ht = hourTierFor(Number(p.coding_time)||0);
   const st = streakTierFor(Number(p.streak)||0);
@@ -1178,11 +1203,11 @@ container.innerHTML = html;
 ## Skill Tree
 
 ```dataviewjs
-const allPages = dv.pages('"daily"').where(p => p.top_lang != null).array();
-const langTotals = {{}};
-for (const p of allPages) {{
+{pages_js}{hours_js}{escape_js}const langTotals = Object.create(null);
+for (const p of codingPages) {{
   const lang = String(p.top_lang || "Other");
-  langTotals[lang] = (langTotals[lang] || 0) + (Number(p.top_lang_hours) || 0);
+  const hours = Number(p.top_lang_hours) || 0;
+  if (hours > 0) langTotals[lang] = (langTotals[lang] || 0) + hours;
 }}
 
 const sorted = Object.entries(langTotals).sort((a,b) => b[1]-a[1]).slice(0,3);
@@ -1287,8 +1312,8 @@ function skillCard(lang, hours, xp, idx) {{
       <div style="flex-shrink:0">${{ring}}</div>
       <div style="min-width:0">
         <div style="font-size:11px;letter-spacing:1.3px;color:#a3a3b3;font-weight:800;margin-bottom:5px">${{RANK_LABELS[idx]}}</div>
-        <div style="font-size:24px;font-weight:800;color:#ffffff;letter-spacing:-0.3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${{lang}}</div>
-        <div style="font-size:13.5px;color:#9d9dab;margin-top:3px">${{hours.toFixed(1)}}h coded · ${{xp.toLocaleString()}} XP</div>
+        <div style="font-size:24px;font-weight:800;color:#ffffff;letter-spacing:-0.3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${{escapeText(lang)}}</div>
+        <div style="font-size:13.5px;color:#9d9dab;margin-top:3px">${{hoursText(hours)}}h coded · ${{xp.toLocaleString()}} XP</div>
       </div>
     </div>
 
@@ -1382,7 +1407,7 @@ container.innerHTML = html;
 ## Trophy Room
 
 ```dataviewjs
-const allPages = dv.pages('"daily"').where(p => p.coding_time != null).array();
+{pages_js}{escape_js}const allPages = codingPages;
 const totalH    = allPages.reduce((s,p) => s+(Number(p.coding_time)||0), 0);
 const totalXP   = allPages.reduce((s,p) => s+(Number(p.xp)||0), 0);
 const totalDays = allPages.length;
@@ -1391,7 +1416,7 @@ const maxDayXP  = Math.max(...allPages.map(p => Number(p.xp)||0), 0);
 const daysOver5 = allPages.filter(p => (Number(p.coding_time)||0) >= 5).length;
 const daysOver3 = allPages.filter(p => (Number(p.coding_time)||0) >= 3).length;
 
-const langTotals = {{}};
+const langTotals = Object.create(null);
 for (const p of allPages) {{
   const lang = String(p.top_lang || "Other");
   langTotals[lang] = (langTotals[lang] || 0) + (Number(p.top_lang_hours) || 0);
@@ -1633,8 +1658,8 @@ function tile(name, desc, iconKey, hue, isLocked, idx) {{
       <div style="display:flex;align-items:center;justify-content:center;height:34px;margin-bottom:8px">
         <img src="${{emojiUrl(emojiCode)}}" width="26" height="26" style="display:block;filter:grayscale(1) brightness(0.55);opacity:0.55" alt=""/>
       </div>
-      <div style="font-size:10px;font-weight:600;color:#454550;line-height:1.25">${{name}}</div>
-      <div style="font-size:8.5px;color:#2c2c33;margin-top:2px">${{desc}}</div>
+      <div style="font-size:10px;font-weight:600;color:#454550;line-height:1.25">${{escapeText(name)}}</div>
+      <div style="font-size:8.5px;color:#2c2c33;margin-top:2px">${{escapeText(desc)}}</div>
     </div>`;
   }}
 
@@ -1678,8 +1703,8 @@ function tile(name, desc, iconKey, hue, isLocked, idx) {{
         filter:drop-shadow(0 10px 18px ${{accent}}66) drop-shadow(0 2px 5px rgba(0,0,0,0.55));
       " alt=""/>
     </div>
-    <div style="position:relative;font-size:13px;font-weight:700;color:#f4f4f8;line-height:1.3">${{name}}</div>
-    <div style="position:relative;font-size:10.5px;color:${{descClr}};margin-top:4px">${{desc}}</div>
+    <div style="position:relative;font-size:13px;font-weight:700;color:#f4f4f8;line-height:1.3">${{escapeText(name)}}</div>
+    <div style="position:relative;font-size:10.5px;color:${{descClr}};margin-top:4px">${{escapeText(desc)}}</div>
   </div>`;
 }}
 
@@ -1746,28 +1771,11 @@ container.innerHTML = html;
 ## Leaderboard
 
 ```dataviewjs
-const MIN_HOURS = {MIN_HOURS_FOR_STREAK};
-const pages = dv.pages('"daily"').where(p => p.xp != null).array();
-
-function toDateStr(val) {{
-  if (!val) return null;
-  if (typeof val === "string") return val.slice(0, 10);
-  if (val.toFormat) return val.toFormat("yyyy-MM-dd");
-  if (val instanceof Date) return localDateStr(val);
-  return String(val).slice(0, 10);
-}}
-
-function localDateStr(d) {{
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${{y}}-${{m}}-${{day}}`;
-}}
+{pages_js}{local_date_js}const MIN_HOURS = {MIN_HOURS_FOR_STREAK};
 
 const byDate = {{}};
-for (const p of pages) {{
-  const dateStr = toDateStr(p.date) || p.file.name;
-  if (dateStr) byDate[dateStr] = Number(p.coding_time) || 0;
+for (const p of codingPages) {{
+  byDate[p.date] = Number(p.coding_time) || 0;
 }}
 
 function calcCurrentStreak() {{
@@ -1775,8 +1783,7 @@ function calcCurrentStreak() {{
   let d = new Date();
   while (true) {{
     const key = localDateStr(d);
-    const h = byDate[key] || 0;
-    if (h >= MIN_HOURS) {{ streak++; d.setDate(d.getDate() - 1); }} else {{ break; }}
+    if (byDate[key] >= MIN_HOURS) {{ streak++; d.setDate(d.getDate() - 1); }} else {{ break; }}
   }}
   return streak;
 }}
@@ -1801,9 +1808,8 @@ const resetLabel = daysLeft > 0 ? `${{daysLeft}}d ${{hoursLeft}}h`
                  : `${{minsLeft}}m`;
 
 const xpByDate = {{}};
-for (const p of pages) {{
-  const ds = toDateStr(p.date) || p.file.name;
-  if (ds) xpByDate[ds] = Number(p.xp) || 0;
+for (const p of codingPages) {{
+  xpByDate[p.date] = Number(p.xp) || 0;
 }}
 let weekXP = 0;
 for (let i = 0; i <= dowToday; i++) {{
@@ -1813,10 +1819,8 @@ for (let i = 0; i <= dowToday; i++) {{
 
 // Точка отсчёта проекта
 let projectStart = null;
-for (const p of pages) {{
-  const ds = toDateStr(p.date) || p.file.name;
-  if (!ds) continue;
-  const d = new Date(ds + "T00:00:00");
+for (const p of codingPages) {{
+  const d = new Date(p.date + "T00:00:00");
   if (!projectStart || d < projectStart) projectStart = d;
 }}
 if (!projectStart) projectStart = todayDate;
@@ -2068,24 +2072,8 @@ container.innerHTML = html;
 ## Top Weeks by XP
 
 ```dataviewjs
-const MIN_HOURS = {MIN_HOURS_FOR_STREAK};
+{pages_js}{local_date_js}{hours_js}const MIN_HOURS = {MIN_HOURS_FOR_STREAK};
 
-const pages = dv.pages('"daily"').where(p => p.date != null).array();
-
-
-function toDateStr(val) {{
-  if (!val) return null;
-  if (typeof val === "string") return val.slice(0, 10);
-  if (val.toFormat) return val.toFormat("yyyy-MM-dd");
-  if (val instanceof Date) return localDateStr(val);
-  return String(val).slice(0, 10);
-}}
-function localDateStr(d) {{
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${{y}}-${{m}}-${{day}}`;
-}}
 function parseLocalDate(dateStr) {{
   const [y, m, d] = dateStr.split("-").map(Number);
   return new Date(y, m - 1, d); // локальная полночь, не UTC
@@ -2103,11 +2091,9 @@ function fmtShort(d) {{
 
 const hoursByDate = {{}};
 const xpByDate = {{}};
-for (const p of pages) {{
-  const ds = toDateStr(p.date);
-  if (!ds) continue;
-  hoursByDate[ds] = Number(p.coding_time) || 0;
-  if (p.xp != null) xpByDate[ds] = Number(p.xp) || 0;
+for (const p of codingPages) {{
+  hoursByDate[p.date] = Number(p.coding_time) || 0;
+  xpByDate[p.date] = Number(p.xp) || 0;
 }}
 
 const knownDates = Object.keys(hoursByDate).sort();
@@ -2218,7 +2204,7 @@ function weekRow(w, rank) {{
     <div style="flex:1;min-width:0">
       <div style="font-size:15.5px;font-weight:800;color:#f0eee9">${{w.label}}</div>
       <div style="font-size:11.5px;color:rgba(230,225,215,0.4);margin-top:2px;font-weight:600;display:flex;align-items:center;gap:4px">
-        ${{emoji("1f525",12)}}${{w.bestStreak}}d streak · ${{w.hours.toFixed(1)}}h coded
+        ${{emoji("1f525",12)}}${{w.bestStreak}}d streak · ${{hoursText(w.hours)}}h coded
       </div>
     </div>
     <div style="text-align:right;flex-shrink:0">
@@ -2291,25 +2277,16 @@ container.innerHTML = html;
 ## Daily Average
 
 ```dataviewjs
-const todayHours = Number(dv.current().coding_time) || 0;
+{pages_js}{local_date_js}const todayHours = Number(day.coding_time) || 0;
 
-function localDateStr(d) {{
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${{y}}-${{m}}-${{day}}`;
-}}
-
-const allPages = dv.pages('"daily"').where(p => p.coding_time != null && p.date != null).array();
 const byDate = {{}};
-for (const p of allPages) {{
-  const key = String(p.date).slice(0, 10);
-  byDate[key] = Number(p.coding_time) || 0;
+for (const p of codingPages) {{
+  byDate[p.date] = Number(p.coding_time) || 0;
 }}
 
 // "Today" comes from this note's own date field (not system clock), so the
 // widget stays consistent regardless of when Obsidian happens to re-render it.
-const todayStr = String(dv.current().date).slice(0, 10);
+const todayStr = day.date;
 const [ty, tm, td] = todayStr.split("-").map(Number);
 const todayDate = new Date(ty, tm - 1, td);
 
@@ -2323,7 +2300,7 @@ for (let i = 0; i < WINDOW; i++) {{
   const d = new Date(todayDate);
   d.setDate(todayDate.getDate() - i);
   const key = localDateStr(d);
-  const h = (key === todayStr) ? todayHours : (byDate[key] || 0);
+  const h = byDate[key] || 0;
   windowSum += h;
   if (h > bestDay.hours) bestDay = {{ date: d, hours: h }};
 }}
@@ -2345,11 +2322,15 @@ const WEEKDAYS_SHORT = ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"];
 const MONTHS_SHORT    = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
 const weekdayShort = WEEKDAYS_SHORT[bestDay.date.getDay()];
 const monthShort   = MONTHS_SHORT[bestDay.date.getMonth()];
-const mostActiveLabel = `${{weekdayShort}} ${{monthShort}} ${{ordinal(bestDay.date.getDate())}}`;
+const mostActiveLabel = bestDay.hours > 0
+  ? `${{weekdayShort}} ${{monthShort}} ${{ordinal(bestDay.date.getDate())}}`
+  : "—";
 
 function fmtH(h) {{
-  const hrs = Math.floor(h);
-  const mins = Math.round((h - hrs) * 60);
+  if (h > 0 && h < 1 / 60) return `${{Math.max(1, Math.round(h * 3600))}} sec`;
+  const totalMinutes = Math.round(h * 60);
+  const hrs = Math.floor(totalMinutes / 60);
+  const mins = totalMinutes % 60;
   if (hrs === 0) return `${{mins}} min`;
   if (mins === 0) return `${{hrs}} hr`;
   return `${{hrs}} hr ${{mins}} min`;
@@ -2385,7 +2366,8 @@ const trackPath = arcPath(cx, cy, R_MID, START_ANGLE, END_ANGLE);
 const fillPath  = gaugeVal > 0.01 ? arcPath(cx, cy, R_MID, START_ANGLE, fillAngleEnd) : "";
 
 let statusLabel, statusColor;
-if      (pctChange >= 100) {{ statusLabel = pctChange + "% Increase";  statusColor = "#ff4436"; }}
+if      (avgHours === 0)   {{ statusLabel = "No coding logged";        statusColor = "#93a3d8"; }}
+else if (pctChange >= 100) {{ statusLabel = pctChange + "% Increase";  statusColor = "#ff4436"; }}
 else if (pctChange >= 50)  {{ statusLabel = pctChange + "% Increase";  statusColor = "#ff6b44"; }}
 else if (pctChange >= 0)   {{ statusLabel = pctChange + "% Increase";  statusColor = "#4ade80"; }}
 else                        {{ statusLabel = Math.abs(pctChange) + "% Below Avg"; statusColor = "#93a3d8"; }}
@@ -2557,19 +2539,9 @@ container.innerHTML = html;
 ## Activity (30 Days)
 
 ```dataviewjs
-const pages = dv.pages('"daily"').where(p => p.coding_time != null).array();
-
-function localDateStr(d) {{
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${{y}}-${{m}}-${{day}}`;
-}}
-
-const byDate = {{}};
-for (const p of pages) {{
-  const key = String(p.date).slice(0, 10);
-  byDate[key] = Number(p.coding_time) || 0;
+{pages_js}{local_date_js}{hours_js}const byDate = {{}};
+for (const p of codingPages) {{
+  byDate[p.date] = Number(p.coding_time) || 0;
 }}
 
 const today = new Date();
@@ -2580,10 +2552,10 @@ for (let i = 29; i >= 0; i--) {{
   days.push(localDateStr(d));
 }}
 
-const allTimeHours = pages.reduce((s, p) => s + (Number(p.coding_time) || 0), 0);
+const allTimeHours = codingPages.reduce((s, p) => s + (Number(p.coding_time) || 0), 0);
 const todayHours   = byDate[todayKey] || 0;
 const idleHours    = Math.max(24 - todayHours, 0);
-const maxDay       = Math.max(...days.map(d => byDate[d] || 0), 0.1);
+const maxDay       = Math.max(...days.map(d => byDate[d] || 0));
 const dayLabel     = today.toLocaleDateString("en-US", {{ weekday: "long" }});
 
 // Явно различимые ступени цвета — не плавный градиент альфы, а отдельные
@@ -2634,7 +2606,7 @@ html += `
   margin-bottom:18px;
 ">
   <span style="font-size:13px;color:#cfd2d8;letter-spacing:0.2px">Coding hours logged:</span>
-  <span style="font-size:15px;font-weight:700;color:#f4f4f6">${{allTimeHours.toFixed(1)}}</span>
+  <span style="font-size:15px;font-weight:700;color:#f4f4f6">${{hoursText(allTimeHours)}}</span>
 </div>`;
 
 // Строка Today | Active | Idle
@@ -2642,13 +2614,13 @@ html += `
 <div style="display:flex;align-items:baseline;gap:14px;margin-bottom:20px;flex-wrap:wrap">
   <span style="font-size:14px;font-weight:700;color:#f4f4f6">${{dayLabel}}</span>
   <span style="font-size:13px;color:#4a4a52">|</span>
-  <span style="font-size:13px;color:#9a9aa4">Active: <strong style="color:#6ee7b7;font-size:14px">${{todayHours.toFixed(1)}}h</strong></span>
+  <span style="font-size:13px;color:#9a9aa4">Active: <strong style="color:#6ee7b7;font-size:14px">${{hoursText(todayHours)}}h</strong></span>
   <span style="font-size:13px;color:#9a9aa4">Idle: <strong style="color:#e5e5e5;font-size:14px">${{idleHours.toFixed(1)}}h</strong></span>
 </div>`;
 
 // Сетка активности — ровно 30 ячеек, по одной на день (10 колонок x 3 ряда).
 // Никаких подписей внутри клетки — дата и часы видны только по наведению.
-html += `<div style="display:grid;grid-template-columns:repeat(${{cols}}, ${{cellSize}}px);gap:${{gap}}px">`;
+html += `<div style="display:grid;grid-template-columns:repeat(${{cols}},minmax(0,1fr));gap:clamp(3px,1vw,${{gap}}px);max-width:${{cols * cellSize + (cols - 1) * gap}}px">`;
 days.forEach((day) => {{
   const h = byDate[day] || 0;
   const color = colorFor(h);
@@ -2659,8 +2631,8 @@ days.forEach((day) => {{
     : `1px solid ${{color === null ? "rgba(255,255,255,0.05)" : "rgba(255,255,255,0.10)"}}`;
 
   html += `
-  <div title="${{day}}: ${{h.toFixed(1)}}h" style="
-    width:${{cellSize}}px;height:${{cellSize}}px;
+  <div title="${{day}}: ${{hoursText(h)}}h" style="
+    aspect-ratio:1;box-sizing:border-box;
     background:${{bg}};
     border:${{border}};
     border-radius:8px;
@@ -2699,7 +2671,7 @@ html += `</div>`;
 // Подвал
 html += `
 <div style="display:flex;justify-content:space-between;margin-top:16px;padding-top:14px;border-top:1px solid rgba(255,255,255,0.06);font-size:11px;color:#6b6b73">
-  <span>Best day: <strong style="color:#a8a8b0">${{maxDay.toFixed(1)}}h</strong></span>
+  <span>Best day: <strong style="color:#a8a8b0">${{hoursText(maxDay)}}h</strong></span>
   <span>Coding Progression System</span>
 </div>`;
 
@@ -2714,29 +2686,24 @@ container.innerHTML = html;
 ## XP (14 Days)
 
 ```dataviewjs
-const allByXP = dv.pages('"daily"')
-  .where(p => p.xp != null)
-  .sort(p => p.file.day || p.date, "asc")
-  .array();
-const pages14 = allByXP.slice(-14);
-
-if (pages14.length === 0) {{
-  dv.paragraph("_No data_");
-}} else {{
+{pages_js}{local_date_js}{escape_js}const end = new Date(day.date + "T00:00:00");
+const byDate = new Map(codingPages.map(p => [p.date, p]));
+const pages14 = Array.from({{ length: 14 }}, (_, i) => {{
+  const date = new Date(end);
+  date.setDate(end.getDate() - 13 + i);
+  const key = localDateStr(date);
+  return byDate.get(key) ?? {{ date: key, xp: 0 }};
+}});
 
 function parseDate(p) {{
-  if (p.file && p.file.day) return p.file.day.toFormat("dd.MM");
-  const raw = String(p.date||"");
-  const parts = raw.split(/[-]/);
-  if (parts.length >= 3) return `${{parts[2].padStart(2,"0")}}.${{parts[1].padStart(2,"0")}}`;
-  return "—";
+  return `${{p.date.slice(8,10)}}.${{p.date.slice(5,7)}}`;
 }}
 
 const totalXP14 = pages14.reduce((s,p) => s+(Number(p.xp)||0), 0);
 const avgXP14   = Math.round(totalXP14 / pages14.length);
 
-const last7 = pages14.slice(-7);
-const prev7 = pages14.slice(0, Math.max(pages14.length-7, 0));
+const last7 = pages14.slice(7);
+const prev7 = pages14.slice(0, 7);
 const last7Sum = last7.reduce((s,p) => s+(Number(p.xp)||0), 0);
 const prev7Sum = prev7.reduce((s,p) => s+(Number(p.xp)||0), 0);
 const deltaPct = prev7Sum > 0
@@ -2751,16 +2718,17 @@ const maxXPVal = Math.max(...xpVals, 1);
 const peakIdx  = xpVals.indexOf(maxXPVal);
 
 // Топ-языки за 14 дней (по вкладу XP дня в его топ-язык)
-const langTotals = {{}};
+const langTotals = Object.create(null);
 for (const p of pages14) {{
-  const lang = String(p.top_lang || "Other");
-  langTotals[lang] = (langTotals[lang] || 0) + (Number(p.xp) || 0);
+  if (p.top_lang && Number(p.coding_time) > 0) {{
+    const lang = String(p.top_lang);
+    langTotals[lang] = (langTotals[lang] || 0) + (Number(p.xp) || 0);
+  }}
 }}
 const topLangs = Object.entries(langTotals).sort((a,b) => b[1]-a[1]).slice(0,4).map(([l]) => l);
 
 // Текущий уровень (по всей истории) для нижней мини-карточки
-const allXPPages = dv.pages('"daily"').where(p => p.xp != null).array();
-const totalXPAll = allXPPages.reduce((s,p) => s+(Number(p.xp)||0), 0);
+const totalXPAll = codingPages.reduce((s,p) => s+(Number(p.xp)||0), 0);
 const level      = Math.floor(totalXPAll / 100);
 const xpInLevel  = totalXPAll % 100;
 
@@ -2835,7 +2803,7 @@ pages14.forEach((p, i) => {{
   svgInner += `<text x="${{x}}" y="${{baseline+18}}" text-anchor="middle" font-size="9" fill="#6c7086" font-family="monospace">${{parseDate(p)}}</text>`;
 }});
 
-const svgHtml = `<svg width="${{width}}" height="${{height}}" viewBox="0 0 ${{width}} ${{height}}">${{svgInner}}</svg>`;
+const svgHtml = `<svg width="${{width}}" height="${{height}}" viewBox="0 0 ${{width}} ${{height}}" style="display:block;width:100%;height:auto">${{svgInner}}</svg>`;
 
 // Языковые чипы
 let pillsHtml = "";
@@ -2848,7 +2816,7 @@ if (topLangs.length > 0) {{
       background:${{active ? "#7F77DD" : "#1e1e2a"}};
       color:${{active ? "#f4f3ff" : "#8a8a96"}};
       border:1px solid ${{active ? "#7F77DD" : "#2a2a36"}};
-    ">${{lang}}</div>`;
+    ">${{escapeText(lang)}}</div>`;
   }});
   pillsHtml += `</div>`;
 }}
@@ -2919,7 +2887,6 @@ let html = `
 
 const container = dv.el("div","");
 container.innerHTML = html;
-}}
 ```
 
 ---
@@ -2932,55 +2899,87 @@ container.innerHTML = html;
 
 # ─── ПРОВЕРКА НАСТРОЕК ────────────────────────────────────────────────────────
 
-def check_config():
-    """Останавливает скрипт с понятным сообщением, если настройки не заполнены."""
+def check_config(require_api_key: bool = True) -> Path:
+    """Проверяет настройки и возвращает путь к vault."""
     missing = []
-    if not WAKATIME_API_KEY:
+    if require_api_key and not WAKATIME_API_KEY.strip():
         missing.append("WAKATIME_API_KEY — получить на https://wakatime.com/settings/api-key")
     if not VAULT_PATH:
         missing.append("VAULT_PATH — абсолютный путь до вашего Obsidian vault")
 
     if missing:
-        print("⚠️  Скрипт не настроен. Откройте wakatime_to_obsidian.py и заполните:")
-        for item in missing:
-            print(f"   • {item}")
-        sys.exit(1)
+        fields = "\n".join(f"   • {item}" for item in missing)
+        raise ValueError(f"Откройте wakatime_to_obsidian.py и заполните настройки.\n{fields}")
 
-    if not Path(VAULT_PATH).exists():
-        print(f"⚠️  Указанный VAULT_PATH не найден: {VAULT_PATH}")
-        print("   Проверьте, что путь указан правильно и vault существует.")
-        sys.exit(1)
+    vault = Path(VAULT_PATH).expanduser()
+    if not vault.is_absolute() or not vault.is_dir():
+        raise ValueError(f"VAULT_PATH должен указывать на существующую папку vault: {vault}")
+
+    folder = Path(DAILY_FOLDER)
+    if folder.is_absolute() or ".." in folder.parts or not (vault / folder).resolve().is_relative_to(vault.resolve()):
+        raise ValueError("DAILY_FOLDER должен быть относительным путём внутри vault.")
+    return vault
 
 # ─── СОЗДАНИЕ ФАЙЛА ──────────────────────────────────────────────────────────
 
-def create_daily_note(target_date: date = None):
-    check_config()
-    today = target_date or date.today()
-    vault = Path(VAULT_PATH)
-    daily_path = vault / DAILY_FOLDER
-    daily_path.mkdir(parents=True, exist_ok=True)
+def read_generated_note(note_path: Path) -> Optional[str]:
+    try:
+        content = note_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
 
-    note_path = daily_path / f"{today.strftime(DATE_FORMAT)}.md"
+    header, heading, _ = content.partition(DAILY_NOTES_HEADING)
+    if not heading or "\n# Coding Day — " not in header or "\n## WakaTime Data\n" not in header:
+        raise ValueError(f"Файл уже существует и не похож на заметку Coding Progression System: {note_path}")
+    return content
+
+
+def save_note(note_path: Path, content: str, previous: Optional[str]) -> None:
+    if previous is not None:
+        user_notes = previous.partition(DAILY_NOTES_HEADING)[2]
+        content = content.partition(DAILY_NOTES_HEADING)[0] + DAILY_NOTES_HEADING + user_notes
+
+    note_path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = None
+    try:
+        with NamedTemporaryFile(
+            dir=note_path.parent, suffix=".tmp", mode="w", encoding="utf-8", delete=False,
+        ) as temp:
+            temp_path = Path(temp.name)
+            temp.write(content)
+        if read_generated_note(note_path) != previous:
+            raise RuntimeError(f"Файл изменился во время обновления. Запустите скрипт снова: {note_path}")
+        temp_path.replace(note_path)
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+    print(f"✅ Заметка сохранена: {note_path}")
+
+
+def create_daily_note(target_date: Optional[date] = None) -> None:
+    vault = check_config()
+    today = target_date or date.today()
+    note_path = vault / DAILY_FOLDER / f"{today.strftime(DATE_FORMAT)}.md"
+    previous = read_generated_note(note_path)
 
     print(f"📡 Загружаю данные WakaTime за {today}...")
     summary = get_wakatime_summary(today)
-    parsed = parse_summary(summary)
+    try:
+        parsed = parse_summary(summary)
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError) as error:
+        raise RuntimeError("WakaTime вернул некорректные данные о времени кодинга или языках.") from error
 
     print(f"⏱  Кодинг сегодня: {parsed['total_hours']}h (топ-язык: {parsed['top_lang']} {parsed['top_lang_hours']}h)")
 
     print("📂 Загружаю историю...")
-    history = load_all_daily_notes(vault, DAILY_FOLDER)
-    # Убираем сегодняшний день из истории (если уже есть)
-    history = [h for h in history if h["date"] != today]
+    history = [h for h in load_all_daily_notes(vault, DAILY_FOLDER) if h["date"] < today]
 
     streak = calculate_streak(history, today, parsed["total_hours"])
-    best_streak = max(get_best_streak(history), streak)
     total_xp = get_total_xp(history)  # XP за всю историю ДО сегодняшнего дня
     xp_today = calculate_xp(
         parsed["top_lang_hours"], parsed["other_hours"], streak,
         parsed["total_hours"], total_xp,
     )
-    weekly = get_weekly_stats(history, today)
     history_top_lang = get_history_top_lang(history)
 
     achievement_bonus = get_achievement_xp_bonus(parsed["total_hours"], streak)
@@ -2992,15 +2991,50 @@ def create_daily_note(target_date: date = None):
     print(f"🔥 Стрик: {streak} дн. | XP сегодня: +{xp_today} | Всего XP: {total_xp + xp_today}")
     print(f"🏆 Топ-язык истории: {history_top_lang}")
 
-    note_content = render_note(
-        today, parsed, streak, best_streak,
-        xp_today, total_xp, history, weekly,
-        history_top_lang,
-    )
+    save_note(note_path, render_note(today, parsed, streak, xp_today), previous)
 
-    note_path.write_text(note_content, encoding="utf-8")
-    print(f"✅ Заметка сохранена: {note_path}")
+
+def refresh_daily_note(target_date: date) -> None:
+    """Обновляет код виджетов из уже сохранённой статистики."""
+    vault = check_config(require_api_key=False)
+    note_path = vault / DAILY_FOLDER / f"{target_date.strftime(DATE_FORMAT)}.md"
+    previous = read_generated_note(note_path)
+    if previous is None:
+        raise ValueError(f"Заметка за {target_date} не найдена: {note_path}")
+
+    metadata = previous.partition("\n## WakaTime Data\n")[2].partition("\n---\n")[0]
+    hours = _extract_field(metadata, "coding_time", float, None)
+    if hours is None or not math.isfinite(hours) or hours < 0:
+        raise ValueError(f"В заметке нет корректного поля coding_time: {note_path}")
+
+    top_hours = _extract_field(metadata, "top_lang_hours", float, 0.0)
+    parsed = {
+        "total_hours": hours,
+        "top_lang": _extract_field(metadata, "top_lang", str, "Other"),
+        "top_lang_hours": top_hours,
+        "other_hours": _extract_field(metadata, "other_hours", float, round(max(hours - top_hours, 0), 2)),
+    }
+    streak = _extract_field(metadata, "streak", int, 0)
+    xp = _extract_field(metadata, "xp", int, 0)
+    save_note(note_path, render_note(target_date, parsed, streak, xp), previous)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Дневник кодинга WakaTime для Obsidian.")
+    parser.add_argument("--refresh", metavar="ГГГГ-ММ-ДД", type=date.fromisoformat,
+                        help="обновить виджеты в существующей заметке без запроса к WakaTime")
+    args = parser.parse_args()
+
+    try:
+        if args.refresh:
+            refresh_daily_note(args.refresh)
+        else:
+            create_daily_note()
+    except (OSError, RuntimeError, ValueError) as error:
+        print(f"⚠️  {error}", file=sys.stderr)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    create_daily_note()
+    sys.exit(main())
